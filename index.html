@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sunflower Point-Cloud</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #h{position:fixed;left:0;right:0;bottom:calc(12px + env(safe-area-inset-bottom,0px));text-align:center;
+     font:13px/1.4 Georgia,serif;color:#8a7a50;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="h">drag to turn · space to pause</div>
+<script>
+const TAU = Math.PI * 2;
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false });
+
+let _s = 20261204;
+const rand = () => (_s = (_s * 1664525 + 1013904223) >>> 0) / 4294967296;
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const tint = (c, s) => [Math.min(1, c[0] * s), Math.min(1, c[1] * s), Math.min(1, c[2] * s)];
+
+// each point: pos(3) normal(3) frontColor(3) backColor(3)
+const PTS = [];
+const put = (p, n, f, b) => PTS.push(p[0], p[1], p[2], n[0], n[1], n[2], f[0], f[1], f[2], b[0], b[1], b[2]);
+
+function frame(center, axis) {
+  const Z = norm(axis);
+  let X = cross([0, 1, 0], Z); if (Math.hypot(...X) < 1e-3) X = [1, 0, 0]; X = norm(X);
+  const Y = cross(Z, X);
+  return {
+    X, Y,
+    pt: p => [center[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], center[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], center[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+    dir: p => [X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+  };
+}
+
+// soft low-frequency mottling, like pigment settling in a wash
+const wash = p => 0.93 + 0.12 * Math.sin(p[0] * 5 + Math.sin(p[1] * 4)) * Math.sin(p[2] * 6 + p[1] * 3);
+
+// a curved, pointed blade (petal, bract or leaf) spreading out from the local origin
+function blade(fr, o, colf) {
+  const ca = Math.cos(o.a), sa = Math.sin(o.a);
+  const wf = u => Math.pow(Math.sin(Math.PI * Math.pow(clamp(u), o.wp)), 0.8);
+  const pos = (u, v) => {
+    const ww = o.W * wf(u) * (1 + o.ser * (Math.abs(Math.sin(u * 58 + o.ph)) - 0.5));
+    const r = o.r0 + o.L * u, z0 = o.L * (o.el0 * u + o.curl * u * u);
+    const sv = v * ww;
+    const fo = o.fold * ww * v * v * (0.3 + u) + o.ruf * ww * Math.sin(u * o.fr + o.ph + v * 1.4) * (0.3 + Math.abs(v));
+    const t = o.tw * u, ct = Math.cos(t), st = Math.sin(t);
+    const s2 = sv * ct - fo * st, f2 = sv * st + fo * ct;
+    return [r * ca - s2 * sa, r * sa + s2 * ca, z0 + f2];
+  };
+  for (let i = 0; i < o.n; i++) {
+    const u = rand(), v = rnd(-1, 1);
+    if (rand() > wf(u)) { i--; continue; }
+    const P = pos(u, v), Pu = pos(u + 0.004, v), Pv = pos(u, v + 0.02);
+    const n = fr.dir(norm(cross(sub(Pu, P), sub(Pv, P))));
+    const [cf, cb] = colf(u, v, Math.abs(v));
+    let s = rnd(0.88, 1.12) * wash(P); if (rand() < 0.02) s *= 1.25;
+    put(fr.pt(P), n, tint(cf, s), tint(cb, s));
+  }
+}
+
+function tube(a, k, b, rad, n, col) {
+  const B = t => [0, 1, 2].map(q => (1 - t) * (1 - t) * a[q] + 2 * (1 - t) * t * k[q] + t * t * b[q]);
+  for (let i = 0; i < n; i++) {
+    const t = rand(), cc = B(t);
+    const d = norm([0, 1, 2].map(q => 2 * (1 - t) * (k[q] - a[q]) + 2 * t * (b[q] - k[q])));
+    let N1 = cross(d, [0, 0, 1]); if (Math.hypot(...N1) < 1e-3) N1 = [1, 0, 0]; N1 = norm(N1);
+    const N2 = cross(d, N1), th = rnd(0, TAU);
+    const nn = [0, 1, 2].map(q => N1[q] * Math.cos(th) + N2[q] * Math.sin(th));
+    const r = rad * (1 + 0.3 * t);
+    const c = col(t, th);
+    put([cc[0] + nn[0] * r, cc[1] + nn[1] * r, cc[2] + nn[2] * r], nn, c, c);
+  }
+  return B;
+}
+
+const petalCol = () => {
+  const k = rnd(0.88, 1.08), p1 = rnd(0, TAU), p2 = rnd(0, TAU), hue = rnd(0, 1);
+  return (u, v, av) => {
+    let c = mix3([0.92, 0.5, 0.05], [1.0, 0.76, 0.1], smooth(0, 0.4, u));
+    c = mix3(c, [1, 0.88, 0.32], smooth(0.55, 1, u) * (0.35 + 0.3 * hue));
+    const pool = Math.sin(u * 7 + p1) * Math.sin(v * 3 + p2);   // thin or pooled pigment
+    c = mix3(c, [1, 0.93, 0.6], clamp(pool, 0, 1) * 0.35);
+    c = mix3(c, [0.85, 0.42, 0.04], clamp(-pool, 0, 1) * 0.25);
+    c = tint(c, (1 - 0.14 * smooth(0.9, 1, Math.abs(Math.sin(v * 22 + p1)))) * k);   // fine veins
+    c = mix3(c, [0.8, 0.4, 0.03], Math.exp(-v * v / 0.008) * 0.4);
+    c = mix3(c, [0.82, 0.45, 0.05], smooth(0.82, 1, av) * 0.45);   // darker pigment at the edge
+    return [c, mix3([0.55, 0.6, 0.16], [0.92, 0.7, 0.12], smooth(0, 0.4, u))];
+  };
+};
+const bractCol = (u, v, av) => {
+  const c = mix3([0.24, 0.38, 0.1], [0.5, 0.6, 0.2], smooth(0.2, 1, u) * 0.7 + 0.2 * av);
+  return [c, c];
+};
+const leafCol = (u, v, av) => {
+  let c = mix3([0.12, 0.28, 0.07], [0.42, 0.55, 0.2], 0.3 + 0.35 * rand() + 0.25 * smooth(0.3, 1, av));
+  const vein = smooth(0.85, 1, Math.abs(Math.sin(u * 16 - av * 5)));
+  c = mix3(c, [0.7, 0.78, 0.45], 0.35 * vein * (1 - av * 0.5));
+  if (av < 0.05) c = mix3(c, [0.75, 0.82, 0.5], 0.6);
+  c = mix3(c, [0.55, 0.5, 0.25], smooth(0.8, 1, av) * 0.5);
+  return [c, mix3([0.42, 0.55, 0.36], [0.62, 0.7, 0.45], av * 0.6)];
+};
+
+function addHead(center, axis, R) {
+  const fr = frame(center, axis);
+  // seed disc: golden-angle spiral, sunken green centre to orange-brown rim
+  const N = 11000;
+  for (let i = 0; i < N; i++) {
+    const t = Math.sqrt((i + 0.5) / N), r = R * t, ang = i * 2.39996323;
+    const sp = Math.sin(21 * ang + 30 * t), sq = Math.sin(34 * ang - 52 * t);
+    let c = mix3([0.2, 0.24, 0.07], [0.2, 0.1, 0.03], smooth(0.08, 0.4, t));
+    c = mix3(c, [0.3, 0.14, 0.04], smooth(0.5, 0.82, t));
+    c = mix3(c, [0.62, 0.32, 0.07], smooth(0.9, 1, t));
+    c = tint(c, (0.5 + 0.6 * Math.abs(sp * sq)) * rnd(0.8, 1.15));   // crossing spirals make diamond-shaped seeds
+    if (rand() < 0.07) c = mix3(c, [0.75, 0.55, 0.28], 0.6);
+    const z = 0.09 * R * t * t + 0.016 * R * sp * sq;
+    put(fr.pt([r * Math.cos(ang), r * Math.sin(ang), z]), fr.dir(norm([Math.cos(ang) * 0.3 * t, Math.sin(ang) * 0.3 * t, 1])), c, [0.3, 0.4, 0.14]);
+  }
+  // green receptacle behind the disc
+  for (let i = 0; i < 3500; i++) {
+    const s = Math.sqrt(rand()), th = rnd(0, TAU), z = -0.05 * R - 0.5 * R * Math.sqrt(1 - s * s);
+    const g = mix3([0.22, 0.34, 0.09], [0.4, 0.5, 0.16], rand());
+    put(fr.pt([1.05 * R * s * Math.cos(th), 1.05 * R * s * Math.sin(th), z]), fr.dir(norm([s * Math.cos(th), s * Math.sin(th), -Math.sqrt(1 - s * s)])), g, g);
+  }
+  // pointed green bracts behind the petals
+  for (let i = 0; i < 18; i++)
+    blade(fr, { a: i * TAU / 18 + rnd(-0.08, 0.08), r0: R * 0.7, L: R * 0.9, W: R * 0.2, el0: -0.6, curl: -0.5, tw: rnd(-0.3, 0.3), fold: 0.3, wp: 0.6, ser: 0, ruf: 0, fr: 10, ph: rnd(0, TAU), n: 500 }, bractCol);
+  // two rows of ray petals, the front row offset by half a step and curling forward
+  const M = 24, LM = [1.05, 1.0, 0.9], EL = [-0.15, 0, 0.15];
+  for (let row = 0; row < 3; row++) for (let i = 0; i < M; i++)
+    blade(fr, {
+      a: (i + row * 0.33) * TAU / M + rnd(-0.07, 0.07), r0: R * 0.88, L: R * 1.55 * LM[row] * rnd(0.9, 1.1), W: R * 0.27,
+      el0: EL[row], curl: rnd(row * 0.1 - 0.4, row * 0.2 + 0.1), tw: rnd(-0.6, 0.6),
+      fold: 0.35, wp: 0.7, ser: 0, ruf: 0.06, fr: rnd(10, 16), ph: rnd(0, TAU), n: 900,
+    }, petalCol());
+}
+
+function addLeaf(stem, t, dx, dz, L) {
+  const B = stem(t), l = Math.hypot(dx, dz); dx /= l; dz /= l;
+  const T = [B[0] + dx * 0.4, B[1] + 0.16, B[2] + dz * 0.4], K = [B[0] + dx * 0.12, B[1] + 0.22, B[2] + dz * 0.12];
+  tube(B, K, T, 0.011, 520, () => { const g = rnd(0.9, 1.1); return [0.4 * g, 0.52 * g, 0.2 * g]; });
+  const fr = frame(T, [dx * 0.15, 1, dz * 0.15]), d = [dx, 0, dz];
+  blade(fr, { a: Math.atan2(dot(d, fr.Y), dot(d, fr.X)), r0: 0, L, W: L * 0.33, el0: 0.2, curl: -0.55, tw: rnd(-0.3, 0.3), fold: 0.5, wp: 0.55, ser: 0.1, ruf: 0.05, fr: 14, ph: rnd(0, TAU), n: 5200 }, leafCol);
+}
+
+function stemCol(t, th) {
+  const g = rnd(0.85, 1.1) * (0.85 + 0.15 * Math.sin(th * 3 + t * 8));
+  const c = mix3([0.36, 0.5, 0.16], [0.46, 0.58, 0.2], 1 - t);
+  return [c[0] * g, c[1] * g, c[2] * g];
+}
+
+(function build() {
+  const root = [0, -2.45, 0];
+  const heads = [
+    { c: [-0.7, 0.95, -0.35], ax: [-0.2, 0.15, 0.95], ctrl: [-0.3, -0.6, -0.2], rad: 0.032 },
+    { c: [0.55, -0.15, 0.3], ax: [0.2, 0.1, 0.95], ctrl: [0.3, -1.4, 0.1], rad: 0.036 },
+  ];
+  const stems = heads.map(h => {
+    const ax = norm(h.ax);
+    return tube([h.c[0] - ax[0] * 0.1, h.c[1] - ax[1] * 0.1, h.c[2] - ax[2] * 0.1 - 0.05], h.ctrl, root, h.rad, 5000, stemCol);
+  });
+  addLeaf(stems[0], 0.35, -1, 0.2, 0.72);
+  addLeaf(stems[0], 0.5, -0.9, -0.3, 0.68);
+  addLeaf(stems[0], 0.72, -0.8, 0.3, 0.45);
+  addLeaf(stems[1], 0.55, 1, 0.2, 0.7);
+  addLeaf(stems[1], 0.75, 0.8, -0.5, 0.55);
+  addLeaf(stems[1], 0.38, -0.3, 0.9, 0.5);
+  addLeaf(stems[1], 0.85, 0.9, 0.3, 0.4);
+  heads.forEach(h => addHead(h.c, h.ax, 0.36));
+})();
+
+const VS = `
+attribute vec3 aPos, aN, aC, aB;
+uniform mat3 uR; uniform float uT, uF, uAsp, uPs;
+varying vec3 vC;
+void main(){
+  vec3 p = aPos;
+  p += 0.012 * vec3(sin(p.y*3.1 + uT*0.8), sin(p.z*2.7 + uT*0.7), sin(p.x*2.9 + uT*0.9));
+  vec3 q = uR * p, n = uR * aN;
+  bool back = n.z < 0.0;
+  vec3 nn = back ? -n : n;
+  float d = max(dot(nn, normalize(vec3(-0.35, 0.55, 0.78))), 0.0);
+  vC = min((back ? aB : aC) * (0.62 + 0.5 * d), 1.0);
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x*uF/uAsp, (q.y + 0.3)*uF, -q.z*0.15*w, w);
+  gl_PointSize = uPs * 6.0 / w;
+}`;
+const FS = `precision mediump float; varying vec3 vC; void main(){ vec2 d = gl_PointCoord - 0.5; if (dot(d, d) > 0.25) discard; gl_FragColor = vec4(vC, 1.0); }`;
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const loc = {}; for (const n of ['aPos', 'aN', 'aC', 'aB']) loc[n] = gl.getAttribLocation(prog, n);
+const U = {}; for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs']) U[n] = gl.getUniformLocation(prog, n);
+
+const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(PTS), gl.STATIC_DRAW);
+const COUNT = PTS.length / 12;
+['aPos', 'aN', 'aC', 'aB'].forEach((n, i) => { gl.enableVertexAttribArray(loc[n]); gl.vertexAttribPointer(loc[n], 3, gl.FLOAT, false, 48, i * 12); });
+
+let W, H;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; cv.width = W * dpr; cv.height = H * dpr;
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize); resize();
+
+// full 360 degree turn about the vertical axis, about 14 seconds per revolution; drag adds to it
+let spin = 0, tilt = 0.12, paused = false, drag = null, t = 0, last = performance.now();
+cv.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY }; cv.setPointerCapture(e.pointerId); cv.style.cursor = 'grabbing'; });
+cv.addEventListener('pointermove', e => { if (!drag) return; spin += (e.clientX - drag.x) * 0.01; tilt = clamp(tilt + (e.clientY - drag.y) * 0.005, -0.5, 0.7); drag.x = e.clientX; drag.y = e.clientY; });
+const end = () => { drag = null; cv.style.cursor = 'grab'; };
+cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
+addEventListener('keydown', e => { if (e.key === ' ') { paused = !paused; e.preventDefault(); } });
+
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  t += dt; if (!paused && !drag) spin += dt * 0.45;
+  const cy = Math.cos(spin), sy = Math.sin(spin), cx = Math.cos(tilt), sx = Math.sin(tilt);
+  const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+  const asp = cv.width / cv.height;
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.uniformMatrix3fv(U.uR, false, R);
+  gl.uniform1f(U.uT, t); gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, Math.min(2.5, 2.5 * asp));
+  gl.uniform1f(U.uPs, Math.max(1.8, Math.min(cv.height, cv.width * 1.2) / 900 * 2.6));
+  gl.drawArrays(gl.POINTS, 0, COUNT);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
